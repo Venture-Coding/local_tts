@@ -37,21 +37,32 @@ def format_money(amount: float, currency: str = "AUD") -> str:
         >>> format_money(1205.50)
         'one thousand two hundred and five dollars and fifty cents'
     """
-    try:
-        # Use num2words with Australian English variant
-        spoken_amount = num2words(amount, to="cardinal", lang="en", variant="au")
-    except (TypeError, ValueError):
-        # Fallback to generic English
-        logger.warning(f"AU variant not available. Using generic English for {amount}")
-        spoken_amount = num2words(amount, to="cardinal", lang="en")
+    amount_rounded = round(float(amount), 2)
+    whole = int(amount_rounded)
+    cents = int(round((amount_rounded - whole) * 100))
 
-    # Add currency suffix
+    spoken_whole = num2words(whole, to="cardinal", lang="en")
+
     if currency.upper() == "AUD":
-        return f"{spoken_amount} dollars"
-    elif currency.upper() == "USD":
-        return f"{spoken_amount} US dollars"
-    else:
-        return f"{spoken_amount} {currency}"
+        unit = "dollar" if whole == 1 else "dollars"
+        if cents == 0:
+            return f"{spoken_whole} {unit}"
+        spoken_cents = num2words(cents, to="cardinal", lang="en")
+        cent_unit = "cent" if cents == 1 else "cents"
+        return f"{spoken_whole} {unit} and {spoken_cents} {cent_unit}"
+
+    if currency.upper() == "USD":
+        unit = "US dollar" if whole == 1 else "US dollars"
+        if cents == 0:
+            return f"{spoken_whole} {unit}"
+        spoken_cents = num2words(cents, to="cardinal", lang="en")
+        cent_unit = "cent" if cents == 1 else "cents"
+        return f"{spoken_whole} {unit} and {spoken_cents} {cent_unit}"
+
+    if cents == 0:
+        return f"{spoken_whole} {currency}"
+    spoken_cents = num2words(cents, to="cardinal", lang="en")
+    return f"{spoken_whole} {currency} and {spoken_cents} cents"
 
 
 def format_otp(otp: str) -> str:

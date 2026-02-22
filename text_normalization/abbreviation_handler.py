@@ -67,6 +67,9 @@ _ABBREVIATIONS: Dict[str, str] = {
     "e.g.": "for example",
 }
 
+# Case-insensitive lookup map (preserves original dictionary for introspection)
+_ABBREVIATIONS_CI: Dict[str, str] = {k.upper(): v for k, v in _ABBREVIATIONS.items()}
+
 
 def expand_abbreviations(text: str) -> str:
     """Replace known BFSI abbreviations with their expanded forms.
@@ -91,7 +94,7 @@ def expand_abbreviations(text: str) -> str:
     def repl(m: Match) -> str:
         original = m.group(0)
         key = original.upper()
-        replacement = _ABBREVIATIONS.get(key)
+        replacement = _ABBREVIATIONS_CI.get(key)
 
         if not replacement:
             return original
@@ -135,6 +138,7 @@ def add_abbreviation(short: str, expanded: str) -> None:
         'Contact My Bank Limited for help.'
     """
     _ABBREVIATIONS[short.upper()] = expanded
+    _ABBREVIATIONS_CI[short.upper()] = expanded
     logger.info(f"Registered abbreviation: {short} -> {expanded}")
 
 

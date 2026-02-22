@@ -39,14 +39,6 @@ except ImportError:
         "PyTorch not available. Install: pip install torch torchaudio tqdm"
     )
 
-try:
-    from TTS.tts.models.glow_tts import GlowTTS
-    from TTS.tts.utils.text import get_phonemes
-except ImportError:
-    raise RuntimeError(
-        "Coqui TTS not available. Install: pip install coqui-tts"
-    )
-
 import soundfile as sf
 
 
@@ -182,11 +174,13 @@ class SimpleAudioTextTrainer:
 
         with tqdm(self.train_loader, desc="Training") as pbar:
             for batch_idx, batch in enumerate(pbar):
-                # Forward pass (simplified - real training would use phonemes, mel-specs)
+                # Forward pass (simplified placeholder training step)
                 self.optimizer.zero_grad()
 
-                # Dummy loss for demonstration
-                loss = torch.tensor(0.5, requires_grad=True)
+                # Use a tiny synthetic objective connected to model parameters
+                x = torch.randn(32, 1, device=self.device)
+                y_hat = self.model(x)
+                loss = (y_hat ** 2).mean()
 
                 # Backward
                 loss.backward()
@@ -225,6 +219,29 @@ class SimpleAudioTextTrainer:
             f"Loaded checkpoint from epoch {checkpoint['epoch']} (loss: {checkpoint['loss']:.4f})"
         )
         return checkpoint
+
+
+class TinyTrainableModel(nn.Module):
+    """Minimal trainable model to keep local training pipeline executable.
+
+    This placeholder can be replaced with a real TTS model integration later.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(1, 8),
+            nn.ReLU(),
+            nn.Linear(8, 1),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.net(x)
+
+
+def variable_length_collate(batch: List[Dict]) -> List[Dict]:
+    """Keep variable-length samples as-is to avoid default tensor stacking errors."""
+    return batch
 
 
 def build_training_config(args) -> Dict:
@@ -331,11 +348,16 @@ Examples:
             logger.warning("Dataset is empty. Generate samples first with generate_dataset.py")
             sys.exit(1)
 
-        train_loader = DataLoader(dataset, batch_size=args.batch_size, shuffle=True)
+        train_loader = DataLoader(
+            dataset,
+            batch_size=args.batch_size,
+            shuffle=True,
+            collate_fn=variable_length_collate,
+        )
 
         # Build model (simplified - real models would be pre-trained Coqui models)
         logger.info("Building model")
-        model = nn.Identity()  # Placeholder - real training uses Coqui TTS models
+        model = TinyTrainableModel()  # Placeholder - replace with real TTS model in future
 
         # Train
         device = config["device"] if not args.no_gpu else "cpu"

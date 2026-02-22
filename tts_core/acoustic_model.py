@@ -1,34 +1,51 @@
-"""AcousticModel wrapper around Coqui TTS with multi-speaker and MPS support.
+"""AcousticModel — Coqui TTS wrapper with Mac MPS support.
 
-Provides a production-ready `AcousticModel` class with:
-- Multi-speaker embeddings for agent voices
-- Mac M2 MPS compatibility
-- Deterministic synthesis for compliance-critical BFSI content
-- Full error handling and logging
+Key design decisions:
+- Coqui's ``gpu=True`` flag only activates CUDA, NOT MPS. We always pass
+  ``gpu=False`` to Coqui's initialiser and then call ``.tts.to(device)`` to
+  move the model to MPS or CUDA ourselves after loading.
+- The transformers compatibility shim is applied before any TTS import so
+  Coqui can load cleanly on transformers >= 4.45.
+- Synthesis is deterministic and compliance-logged at every step.
 """
 
 import logging
-import os
 from pathlib import Path
-from typing import Optional, Union, List, Dict, Any
+from typing import Any, Dict, List, Optional, Union
 
 import numpy as np
+import soundfile as sf
+
+from .utils import apply_transformers_shim, resolve_device
+
+# Apply shim before Coqui import so its internal imports succeed
+apply_transformers_shim()
 
 try:
     from TTS.api import TTS
     import torch
-except ImportError as e:
-    raise RuntimeError(f"Required libraries not available. Install `coqui-tts` and `torch`. Error: {e}")
-
-import soundfile as sf
+except ImportError as exc:
+    raise RuntimeError(
+        "Coqui TTS or PyTorch not installed. Run: pip install coqui-tts torch torchaudio"
+    ) from exc
 
 logger = logging.getLogger(__name__)
 
 
 class AcousticModel:
-    """Multi-speaker Coqui TTS wrapper with MPS/GPU support.
-    
-    Designed for BFSI applications with deterministic output and compliance logging.
+    """Multi-speaker Coqui TTS wrapper for BFSI speech synthesis.
+
+    Works on Mac M1/M2 (MPS), CUDA, and CPU. Multi-speaker VCTK VITS
+    is the default model, providing 4 BFSI agent voices out of the box.
+
+    Usage::
+
+        model = AcousticModel()
+        model.synthesize(
+            text="Your account balance is one thousand two hundred dollars",
+            speaker="p225",
+            output_path="balance.wav",
+        )
     """
 
     def __init__(
@@ -38,61 +55,49 @@ class AcousticModel:
         device: Optional[str] = None,
         sample_rate: int = 22050,
         log_level: str = "INFO",
-    ):
-        """Initialize the acoustic model.
+    ) -> None:
+        """Initialise the acoustic model.
 
         Args:
-            model_name: Coqui TTS model identifier (default: VITS multi-speaker)
-            use_gpu: Enable GPU acceleration (MPS on Mac, CUDA on Linux/Windows)
-            device: Force device ('cpu', 'cuda', 'mps'). If None, auto-detect.
-            sample_rate: Output audio sample rate in Hz (default 22050)
-            log_level: Logging level for compliance tracking
-
-        Raises:
-            RuntimeError: If TTS library or torch not available
+            model_name:  Coqui model ID (default VCTK multi-speaker VITS).
+            use_gpu:     Whether to attempt GPU acceleration.
+                         On Mac, MPS is auto-detected and used.
+                         On Linux/Windows, CUDA is used when available.
+            device:      Force a specific device string ('cpu', 'cuda', 'mps').
+                         Overrides use_gpu when set.
+            sample_rate: Audio sample rate for saved WAV files (Hz).
+            log_level:   Python logging level string.
         """
         logging.basicConfig(level=log_level)
-        self.logger = logger
-        self.logger.info(f"Initializing AcousticModel: {model_name}")
+        self.logger = logging.getLogger(__name__)
+        self.logger.info(f"Initialising AcousticModel with model: {model_name}")
 
         self.model_name = model_name
         self.sample_rate = sample_rate
-        self.device = self._resolve_device(device, use_gpu)
+        self.device = resolve_device(preferred=device, use_gpu=use_gpu)
 
-        # Load TTS model with device specification
+        # Always load weights on CPU first.
+        # Coqui's gpu=True only enables CUDA and raises AssertionError on Mac.
+        # After loading we call .tts.to(device) to move to MPS or CUDA ourselves.
+        self.logger.info(f"Loading model weights on CPU, will move to {self.device} after init…")
         try:
-            self.model = TTS(
-                model_name=model_name,
-                progress_bar=False,
-                gpu=use_gpu,
-                device=self.device,
-            )
-            self.logger.info(f"Model loaded on device: {self.device}")
-        except Exception as e:
-            self.logger.error(f"Failed to load model {model_name}: {e}")
-            raise RuntimeError(f"Failed to initialize TTS model: {e}")
+            self.model = TTS(model_name=model_name, progress_bar=False, gpu=False)
+        except Exception as exc:
+            self.logger.error(f"Failed to load Coqui model '{model_name}': {exc}")
+            raise RuntimeError(f"Could not initialise TTS model: {exc}") from exc
 
-    @staticmethod
-    def _resolve_device(device: Optional[str], use_gpu: bool) -> str:
-        """Resolve the computation device (MPS, CUDA, or CPU).
-        
-        Handles Mac M1/M2 (MPS), NVIDIA (CUDA), and fallback to CPU.
-        """
-        if device:
-            return device
-        if not use_gpu:
-            return "cpu"
-
-        # Auto-detect GPU device
-        if torch.backends.mps.is_available():
-            logger.info("MPS (Metal) detected on Mac. Using GPU acceleration.")
-            return "mps"
-        elif torch.cuda.is_available():
-            logger.info(f"CUDA detected. Using GPU: {torch.cuda.get_device_name(0)}")
-            return "cuda"
+        # Move to target device (handles MPS transparently)
+        if self.device != "cpu":
+            try:
+                self.model.tts.to(self.device)
+                self.logger.info(f"Model moved to {self.device}")
+            except Exception as exc:
+                self.logger.warning(
+                    f"Could not move model to {self.device}, staying on CPU. Reason: {exc}"
+                )
+                self.device = "cpu"
         else:
-            logger.warning("No GPU detected. Falling back to CPU (slower).")
-            return "cpu"
+            self.logger.info("Model running on CPU.")
 
     def synthesize(
         self,
@@ -101,55 +106,66 @@ class AcousticModel:
         output_path: Optional[Union[str, Path]] = None,
         metadata: Optional[Dict[str, Any]] = None,
     ) -> Optional[np.ndarray]:
-        """Synthesize speech from text with optional speaker selection.
+        """Synthesise speech from normalised text.
 
         Args:
-            text: Input text to synthesize (will be normalized upstream)
-            speaker: Speaker ID or name (e.g., 'p225', 'professional_male')
-            output_path: If provided, saves to this path and returns None
-            metadata: Optional metadata dict for compliance logging
+            text:        Normalised input text ready for synthesis.
+            speaker:     VCTK speaker ID (e.g. 'p225') or None for single-speaker models.
+            output_path: If given, writes a WAV file and returns None.
+                         If None, returns the raw waveform as a float32 numpy array.
+            metadata:    Optional compliance-logging dict (logged at DEBUG level).
 
         Returns:
-            Numpy waveform array (float32, mono) if output_path is None, else None
+            float32 numpy waveform if output_path is None, else None.
 
-        Example:
-            >>> model = AcousticModel()
-            >>> wav = model.synthesize("Your account balance is twelve hundred and five dollars", speaker="p225")
-            >>> model.save_wav(wav, "output.wav")
+        Raises:
+            ValueError:   on empty/invalid input text.
+            RuntimeError: on synthesis failure.
         """
         if not text or not isinstance(text, str):
             raise ValueError("text must be a non-empty string")
 
-        self.logger.info(f"Synthesizing ({len(text)} chars) with speaker={speaker}")
+        self.logger.info(f"Synthesising {len(text)} chars | speaker={speaker}")
         if metadata:
-            self.logger.debug(f"Metadata: {metadata}")
+            self.logger.debug(f"Synthesis metadata: {metadata}")
 
         try:
-            # Use Coqui's tts_to_file if output_path provided (more efficient)
-            if output_path:
+            if output_path is not None:
                 output_path = Path(output_path)
                 output_path.parent.mkdir(parents=True, exist_ok=True)
+                self.model.tts_to_file(
+                    text=text,
+                    speaker=speaker,
+                    file_path=str(output_path),
+                )
+                self.logger.info(f"Saved WAV → {output_path}")
+                return None
 
-                try:
-                    # Try native tts_to_file method
-                    self.model.tts_to_file(text=text, speaker=speaker, file_path=str(output_path))
-                    self.logger.info(f"Saved synthesis to {output_path}")
-                    return None
-                except TypeError:
-                    # Fallback: synthesize in-memory and save
-                    wav = self.model.tts(text=text, speaker=speaker)
-                    self.save_wav(wav, str(output_path), sample_rate=self.sample_rate)
-                    self.logger.info(f"Saved synthesis (fallback) to {output_path}")
-                    return None
-
-            # Return waveform for downstream processing
             wav = self.model.tts(text=text, speaker=speaker)
-            self.logger.debug(f"Waveform shape: {wav.shape if hasattr(wav, 'shape') else len(wav)}")
-            return np.asarray(wav, dtype=np.float32)
+            wav_arr = np.asarray(wav, dtype=np.float32)
+            self.logger.debug(
+                f"Waveform shape: {wav_arr.shape}, "
+                f"duration: {wav_arr.shape[0] / self.sample_rate:.2f}s"
+            )
+            return wav_arr
 
-        except Exception as e:
-            self.logger.error(f"Synthesis failed for text: {text[:50]}... Error: {e}")
-            raise RuntimeError(f"Synthesis failed: {e}")
+        except Exception as exc:
+            self.logger.error(f"Synthesis failed: {exc}")
+            raise RuntimeError(f"Synthesis failed: {exc}") from exc
+
+    def synthesize_to_bytes(self, text: str, speaker: Optional[str] = None) -> bytes:
+        """Synthesise and return raw PCM bytes (int16) for streaming or IVR.
+
+        Args:
+            text:    Normalised input text.
+            speaker: VCTK speaker ID or None.
+
+        Returns:
+            Raw 16-bit PCM bytes at self.sample_rate.
+        """
+        wav = self.synthesize(text=text, speaker=speaker)
+        pcm = (wav * 32767).astype(np.int16)
+        return pcm.tobytes()
 
     @staticmethod
     def save_wav(
@@ -190,20 +206,63 @@ class AcousticModel:
             raise IOError(f"Failed to save {filepath}: {e}")
 
     def get_speakers(self) -> Optional[List[str]]:
-        """Return list of available speakers for the current model.
-        
+        """Return available speaker IDs for the loaded model.
+
         Returns:
-            List of speaker IDs/names, or None if model doesn't support multi-speaker
+            List of speaker ID strings, or None if model is single-speaker.
         """
         try:
-            if hasattr(self.model, "speakers"):
-                speakers = self.model.speakers
-                self.logger.info(f"Available speakers: {speakers}")
-                return speakers
+            speakers = getattr(self.model, "speakers", None)
+            if speakers:
+                self.logger.debug(f"{len(speakers)} speakers available")
+            return speakers
+        except Exception as exc:
+            self.logger.debug(f"Could not retrieve speaker list: {exc}")
             return None
-        except Exception as e:
-            self.logger.debug(f"Could not retrieve speakers: {e}")
-            return None
+
+    @staticmethod
+    def save_wav(
+        wav: Union[np.ndarray, List],
+        filepath: Union[str, Path],
+        sample_rate: int = 22050,
+    ) -> None:
+        """Save a waveform array to a WAV file.
+
+        Normalises peak amplitude to ≤ 1.0 to prevent clipping before write.
+
+        Args:
+            wav:         Waveform as numpy array or list (mono, float32).
+            filepath:    Destination .wav path.
+            sample_rate: Sample rate in Hz.
+
+        Raises:
+            ValueError: If waveform is empty.
+            IOError:    If the file cannot be written.
+        """
+        filepath = Path(filepath)
+        filepath.parent.mkdir(parents=True, exist_ok=True)
+
+        wav_arr = np.asarray(wav, dtype=np.float32)
+        if wav_arr.size == 0:
+            raise ValueError("Cannot save: waveform array is empty.")
+
+        peak = np.abs(wav_arr).max()
+        if peak > 1.0:
+            wav_arr = wav_arr / peak
+            logger.warning(f"Peak amplitude {peak:.3f} > 1.0 — normalised to prevent clipping.")
+
+        try:
+            sf.write(filepath, wav_arr, sample_rate)
+            logger.info(f"Saved {filepath} ({wav_arr.shape[0] / sample_rate:.2f}s @ {sample_rate}Hz)")
+        except Exception as exc:
+            logger.error(f"WAV write failed for {filepath}: {exc}")
+            raise IOError(f"Failed to write {filepath}: {exc}") from exc
+
+    def __repr__(self) -> str:
+        return (
+            f"AcousticModel(model={self.model_name!r}, "
+            f"device={self.device!r}, sample_rate={self.sample_rate})"
+        )
 
 
 __all__ = ["AcousticModel"]

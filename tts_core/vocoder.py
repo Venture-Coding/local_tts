@@ -1,29 +1,40 @@
-"""Modular vocoder for mel-spectrogram to waveform conversion.
+"""VocoderModel — HiFiGAN mel-to-waveform conversion.
 
-Provides HiFiGAN vocoding with a swappable API. Can be extended to support
-other vocoders (MB-MelGAN, UnivNet) without changing the main TTS pipeline.
+NOTE: ``TTS.vocoder.api`` is not present in all Coqui distributions.
+This module is imported optionally in ``tts_core/__init__.py`` and will
+raise a clear RuntimeError only when you actually instantiate VocoderModel,
+not at package import time.
 """
 
+import importlib.util
 import logging
-from pathlib import Path
 from typing import Optional, Union
 
 import numpy as np
 
+from .utils import apply_transformers_shim, resolve_device
+
+# Apply shim before any Coqui import
+apply_transformers_shim()
+
 try:
-    from TTS.vocoder.api import Vocoder
     import torch
-except ImportError as e:
-    raise RuntimeError(f"Required libraries not available. Install `coqui-tts` and `torch`. Error: {e}")
+except ImportError as exc:
+    raise RuntimeError("PyTorch not installed. Run: pip install torch torchaudio") from exc
 
 logger = logging.getLogger(__name__)
 
 
 class VocoderModel:
     """HiFiGAN vocoder wrapper for mel-to-waveform conversion.
-    
-    Designed for modular integration; allows easy swapping of vocoder models
-    without changing the TTS pipeline.
+
+    Loads a Coqui vocoder model and exposes a ``vocode(mel)`` method.
+    Only available when ``TTS.vocoder.api`` exists in the installed Coqui package.
+
+    Usage::
+
+        vocoder = VocoderModel()  # loads HiFiGAN
+        wav = vocoder.vocode(mel_array)   # mel shape: (80, T)
     """
 
     def __init__(
@@ -31,82 +42,72 @@ class VocoderModel:
         vocoder_name: str = "vocoder_models/universal/libri-tts/hifigan_v2",
         use_gpu: bool = True,
         device: Optional[str] = None,
-    ):
-        """Initialize the vocoder model.
+    ) -> None:
+        """Initialise the vocoder.
 
         Args:
-            vocoder_name: Coqui vocoder model identifier
-            use_gpu: Enable GPU acceleration
-            device: Force device ('cpu', 'cuda', 'mps'). If None, auto-detect.
+            vocoder_name: Coqui vocoder model identifier.
+            use_gpu:      Whether to attempt GPU acceleration.
+            device:       Force a specific device string. Overrides use_gpu.
 
         Raises:
-            RuntimeError: If vocoder library not available
+            RuntimeError: If ``TTS.vocoder.api`` is not available in the
+                          installed Coqui package, or if model load fails.
         """
-        self.vocoder_name = vocoder_name
-        self.device = self._resolve_device(device, use_gpu)
-
-        try:
-            self.vocoder = Vocoder(
-                model_name=vocoder_name,
-                progress_bar=False,
-                gpu=use_gpu,
-                device=self.device,
+        if importlib.util.find_spec("TTS.vocoder.api") is None:
+            raise RuntimeError(
+                "TTS.vocoder.api is not available in the installed Coqui package.\n"
+                "The standalone vocoder API was removed in newer Coqui distributions.\n"
+                "Use AcousticModel.synthesize() for end-to-end synthesis instead."
             )
-            logger.info(f"Vocoder loaded: {vocoder_name} on device {self.device}")
-        except Exception as e:
-            logger.error(f"Failed to load vocoder {vocoder_name}: {e}")
-            raise RuntimeError(f"Failed to initialize vocoder: {e}")
 
-    @staticmethod
-    def _resolve_device(device: Optional[str], use_gpu: bool) -> str:
-        """Resolve computation device (MPS, CUDA, or CPU)."""
-        if device:
-            return device
-        if not use_gpu:
-            return "cpu"
-        if torch.backends.mps.is_available():
-            logger.info("Using MPS (Metal) GPU on Mac")
-            return "mps"
-        elif torch.cuda.is_available():
-            logger.info(f"Using CUDA GPU: {torch.cuda.get_device_name(0)}")
-            return "cuda"
-        else:
-            logger.warning("No GPU available. Using CPU (slower).")
-            return "cpu"
+        from TTS.vocoder.api import Vocoder  # noqa: PLC0415
+
+        self.vocoder_name = vocoder_name
+        self.device = resolve_device(preferred=device, use_gpu=use_gpu)
+
+        # Always load on CPU then move; Coqui gpu=True only activates CUDA.
+        try:
+            self.vocoder = Vocoder(model_name=vocoder_name, progress_bar=False, gpu=False)
+        except Exception as exc:
+            raise RuntimeError(f"Failed to load vocoder '{vocoder_name}': {exc}") from exc
+
+        if self.device != "cpu":
+            try:
+                self.vocoder.model.to(self.device)
+                logger.info(f"Vocoder moved to {self.device}")
+            except Exception as exc:
+                logger.warning(f"Could not move vocoder to {self.device}: {exc}. Using CPU.")
+                self.device = "cpu"
+
+        logger.info(f"Vocoder ready: {vocoder_name} on {self.device}")
 
     def vocode(self, mel: np.ndarray) -> np.ndarray:
         """Convert mel-spectrogram to waveform.
 
         Args:
-            mel: Mel-spectrogram array (freq × time, typically 80 × T)
+            mel: Mel-spectrogram array (freq × time), shape (n_mels, T).
 
         Returns:
-            Waveform array (mono, float32)
+            Waveform as float32 numpy array (mono).
 
         Raises:
-            ValueError: If mel-spectrogram is invalid
+            ValueError:   If mel is empty or None.
+            RuntimeError: If vocoding fails.
         """
         if mel is None or mel.size == 0:
             raise ValueError("Invalid mel-spectrogram: empty or None")
 
         try:
-            mel_tensor = torch.from_numpy(mel).float().unsqueeze(0)
-            if self.device == "mps":
-                mel_tensor = mel_tensor.to(self.device)
-            else:
-                mel_tensor = mel_tensor.to(self.device)
-
+            mel_tensor = torch.from_numpy(mel).float().unsqueeze(0).to(self.device)
             with torch.no_grad():
                 wav = self.vocoder.decode(mel_tensor)
-
-            # Convert to numpy
-            wav = wav.squeeze().cpu().numpy() if torch.is_tensor(wav) else wav
-            logger.debug(f"Vocoded mel {mel.shape} -> waveform {wav.shape}")
-            return np.asarray(wav, dtype=np.float32)
-
-        except Exception as e:
-            logger.error(f"Vocoding failed: {e}")
-            raise RuntimeError(f"Vocoding failed: {e}")
+            wav_np = wav.squeeze().cpu().numpy() if torch.is_tensor(wav) else wav
+            logger.debug(f"Vocoded mel {mel.shape} → waveform {wav_np.shape}")
+            return np.asarray(wav_np, dtype=np.float32)
+        except Exception as exc:
+            logger.error(f"Vocoding failed: {exc}")
+            raise RuntimeError(f"Vocoding failed: {exc}") from exc
 
 
 def vocode(mel: np.ndarray, vocoder: Optional[VocoderModel] = None) -> np.ndarray:

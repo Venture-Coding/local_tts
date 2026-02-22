@@ -7,8 +7,10 @@ Provides:
 - Full compliance logging and error handling
 """
 
+import logging
+
+from .utils import apply_transformers_shim, resolve_device
 from .acoustic_model import AcousticModel
-from .vocoder import VocoderModel, vocode
 from .multi_speaker import (
     get_speaker_id,
     get_speaker_embedding,
@@ -19,10 +21,20 @@ from .multi_speaker import (
     DEFAULT_SPEAKER,
 )
 
+logger = logging.getLogger(__name__)
+
+# Optional vocoder export: some Coqui distributions do not provide TTS.vocoder.api
+try:
+    from .vocoder import VocoderModel, vocode
+except Exception as e:
+    VocoderModel = None
+    vocode = None
+    logger.warning(f"Vocoder module unavailable; continuing without vocoder exports. Error: {e}")
+
 __all__ = [
     # Acoustic model
     "AcousticModel",
-    # Vocoder
+    # Vocoder (optional)
     "VocoderModel",
     "vocode",
     # Multi-speaker
@@ -33,4 +45,7 @@ __all__ = [
     "register_agent",
     "AGENT_SPEAKERS",
     "DEFAULT_SPEAKER",
+    # Shared utils
+    "apply_transformers_shim",
+    "resolve_device",
 ]
